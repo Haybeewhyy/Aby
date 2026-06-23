@@ -1,0 +1,219 @@
+<script>
+(function () {
+  var TIER_REDIRECTS = {
+    "Tier 1": "https://go.oncehub.com/pompa-consultation-t1",
+    "Tier 2": "https://go.oncehub.com/pompa-consultation-t2",
+    "Tier 3": "https://go.oncehub.com/pompa-consultation-t3",
+  };
+
+  var FIELD_QUERY_KEY = "lead-quality_129pi";
+  var purchaseDetected = false;
+
+  // ── Tier detection ────────────────────────────────────────────────────────
+
+  function findDropdown() {
+    var sel =
+      document.querySelector('select[name="' + FIELD_QUERY_KEY + '"]') ||
+      document.querySelector('select[id="' + FIELD_QUERY_KEY + '"]');
+    if (!sel) {
+      document.querySelectorAll("select").forEach(function (s) {
+        if (!sel) {
+          for (var i = 0; i < s.options.length; i++) {
+            if (/^Tier [123]$/.test(s.options[i].text.trim())) {
+              sel = s;
+              break;
+            }
+          }
+        }
+      });
+    }
+    return sel;
+  }
+
+  function getRedirectUrl() {
+    var sel = findDropdown();
+    var tier = null;
+    if (sel && sel.selectedIndex >= 0) {
+      tier = sel.options[sel.selectedIndex].text.trim();
+    }
+    if (!tier || !TIER_REDIRECTS[tier]) {
+      tier = sessionStorage.getItem("ghl_lead_type_tier");
+    }
+    return tier ? TIER_REDIRECTS[tier] : null;
+  }
+
+  function saveTier() {
+    var sel = findDropdown();
+    if (sel && sel.selectedIndex >= 0) {
+      var text = sel.options[sel.selectedIndex].text.trim();
+      if (TIER_REDIRECTS[text]) sessionStorage.setItem("ghl_lead_type_tier", text);
+    }
+  }
+
+  function attachDropdownListener() {
+    var sel = findDropdown();
+    if (sel) {
+      sel.addEventListener("change", saveTier);
+    } else {
+      setTimeout(attachDropdownListener, 400);
+    }
+  }
+
+  // ── On purchase success: redirect ─────────────────────────────────────────
+
+  function onPurchaseSuccess() {
+    if (purchaseDetected) return;
+    purchaseDetected = true;
+    saveTier();
+    var url = getRedirectUrl();
+    if (url) {
+      setTimeout(function () { window.location.href = url; }, 300);
+    }
+  }
+
+  // ── Intercept ALL navigation after purchase ───────────────────────────────
+
+  try {
+    var _locDesc = Object.getOwnPropertyDescriptor(Location.prototype, "href");
+    if (_locDesc && _locDesc.set) {
+      Object.defineProperty(Location.prototype, "href", {
+        get: _locDesc.get,
+        set: function (url) {
+          if (purchaseDetected) {
+            var tierUrl = getRedirectUrl();
+            if (tierUrl) { _locDesc.set.call(this, tierUrl); return; }
+          }
+          _locDesc.set.call(this, url);
+        },
+        configurable: true,
+      });
+    }
+  } catch (e) {}
+
+  // Override location.replace
+  var _origReplace = window.location.replace.bind(window.location);
+  try {
+    window.location.replace = function (url) {
+      if (purchaseDetected) {
+        var tierUrl = getRedirectUrl();
+        if (tierUrl) { _origReplace(tierUrl); return; }
+      }
+      _origReplace(url);
+    };
+  } catch (e) {}
+
+  // Override location.assign
+  var _origAssign = window.location.assign.bind(window.location);
+  try {
+    window.location.assign = function (url) {
+      if (purchaseDetected) {
+        var tierUrl = getRedirectUrl();
+        if (tierUrl) { _origAssign(tierUrl); return; }
+      }
+      _origAssign(url);
+    };
+  } catch (e) {}
+
+  // Override history.pushState
+  var _origPushState = history.pushState.bind(history);
+  history.pushState = function (state, title, url) {
+    if (purchaseDetected && url) {
+      var tierUrl = getRedirectUrl();
+      if (tierUrl) { window.location.href = tierUrl; return; }
+    }
+    _origPushState(state, title, url);
+  };
+
+  // ── XHR interception ─────────────────────────────────────────────────────
+
+  var _open = XMLHttpRequest.prototype.open;
+  var _send = XMLHttpRequest.prototype.send;
+
+  XMLHttpRequest.prototype.open = function (method, url) {
+    this._ghlUrl = url;
+    _open.apply(this, arguments);
+  };
+
+  XMLHttpRequest.prototype.send = function () {
+    var xhr = this;
+    xhr.addEventListener("load", function () {
+      if (xhr.status !== 200) return;
+      try {
+        var data = JSON.parse(xhr.responseText);
+        var ok =
+          data.status === "success" ||
+          data.success === true ||
+          data.status === "paid" ||
+          data.status === "completed" ||
+          (data.data && (data.data.orderId || data.data.id)) ||
+          (data.order && data.order.id) ||
+          (data.contact && data.contact.id);
+        if (ok) onPurchaseSuccess();
+      } catch (e) {}
+    });
+    _send.apply(this, arguments);
+  };
+
+  // ── Fetch interception ────────────────────────────────────────────────────
+
+  var _fetch = window.fetch;
+  window.fetch = function (input, init) {
+    return _fetch.apply(this, arguments).then(function (response) {
+      if (response.ok) {
+        response.clone().json().then(function (data) {
+          var ok =
+            data.status === "success" ||
+            data.success === true ||
+            data.status === "paid" ||
+            data.status === "completed" ||
+            (data.data && (data.data.orderId || data.data.id)) ||
+            (data.order && data.order.id) ||
+            (data.contact && data.contact.id);
+          if (ok) onPurchaseSuccess();
+        }).catch(function () {});
+      }
+      return response;
+    });
+  };
+
+  // ── GHL / CF2 custom events ───────────────────────────────────────────────
+
+  var successEvents = [
+    "orderFormSubmitSuccess",
+    "purchaseSuccess",
+    "orderSuccess",
+    "cf2:orderform:submit:success",
+    "cf:purchase",
+    "ghl:order:success",
+  ];
+
+  successEvents.forEach(function (name) {
+    document.addEventListener(name, function (e) {
+      e.stopImmediatePropagation();
+      onPurchaseSuccess();
+    }, true);
+  });
+
+  // ── MutationObserver — watch for GHL success UI appearing ─────────────────
+
+  var observer = new MutationObserver(function () {
+    var body = document.body.innerText || "";
+    if (
+      !purchaseDetected &&
+      /order (is |was |has been )?(confirmed|received|placed|complete)/i.test(body)
+    ) {
+      onPurchaseSuccess();
+    }
+  });
+
+  document.addEventListener("DOMContentLoaded", function () {
+    observer.observe(document.body, { childList: true, subtree: true });
+    attachDropdownListener();
+  });
+
+  if (document.readyState !== "loading") {
+    if (document.body) observer.observe(document.body, { childList: true, subtree: true });
+    attachDropdownListener();
+  }
+})();
+</script>
